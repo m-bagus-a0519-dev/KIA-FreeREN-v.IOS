@@ -134,6 +134,34 @@ public struct WebAppManifest: Codable, Equatable, Sendable {
         return false
     }
 
+    /// Well-known SSO/OAuth hosts that must be allowed to open as popups even when outside app scope.
+    public static let knownAuthHosts: [String] = [
+        "accounts.google.com",
+        "appleid.apple.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "www.facebook.com"
+    ]
+
+    public static func isKnownAuthHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return knownAuthHosts.contains { host == $0 || host.hasSuffix(".\($0)") }
+    }
+
+    /// Resolves a deep-link path (which may contain a query/fragment) against `startUrl`.
+    public func resolveURL(path: String) -> URL? {
+        guard let base = URL(string: startUrl),
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let normalized = path.hasPrefix("/") ? path : "/\(path)"
+        guard let relative = URLComponents(string: normalized) else { return nil }
+        components.percentEncodedPath = relative.percentEncodedPath.isEmpty ? "/" : relative.percentEncodedPath
+        components.percentEncodedQuery = relative.percentEncodedQuery
+        components.percentEncodedFragment = relative.percentEncodedFragment
+        return components.url
+    }
+
     private static func isVersion(_ current: String, atLeast required: String) -> Bool {
         let currentParts = current.split(separator: ".").compactMap { Int($0) }
         let requiredParts = required.split(separator: ".").compactMap { Int($0) }

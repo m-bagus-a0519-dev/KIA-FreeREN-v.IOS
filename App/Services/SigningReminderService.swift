@@ -6,60 +6,61 @@ final class SigningReminderService: ObservableObject {
     @Published private(set) var lastResetDate: Date
 
     private let defaultsKey = "WebAppRuntime.signingResetDate"
+    private static let reminderIDs = ["signing-day-5", "signing-day-6"]
 
     init() {
-        if let saved = UserDefaults.standard.object(forKey: defaultsKey) as? Date {
-            self.lastResetDate = saved
-        } else {
-            let now = Date()
-            UserDefaults.standard.set(now, forKey: defaultsKey)
-            self.lastResetDate = now
+        let saved = UserDefaults.standard.object(forKey: defaultsKey) as? Date
+        var reset = saved ?? Date()
+        // SideStore/AltStore re-signs by reinstalling the bundle: a newer bundle date means a fresh 7-day window.
+        if let bundleDate = Self.bundleInstallDate(), bundleDate > reset {
+            reset = bundleDate
         }
+        self.lastResetDate = reset
+        UserDefaults.standard.set(reset, forKey: defaultsKey)
     }
 
     var daysRemaining: Int {
-        let elapsed = Calendar.current.dateComponents([.day], from: lastResetDate, to: Date()).day ?? 0
-        return max(0, 7 - elapsed)
+        let elapsed = Date().timeIntervalSince(lastResetDate) / 86400
+        return max(0, 7 - Int(elapsed.rounded(.down)))
+    }
+
+    var expiryDate: Date {
+        lastResetDate.addingTimeInterval(7 * 86400)
     }
 
     func resetSevenDayTimer() {
-        let now = Date()
-        lastResetDate = now
-        UserDefaults.standard.set(now, forKey: defaultsKey)
-        scheduleReminders()
+        lastResetDate = Date()
+        UserDefaults.standard.set(lastResetDate, forKey: defaultsKey)
+        rescheduleReminders()
     }
 
-    func scheduleRemindersIfNeeded() {
-        UNUserNotificationCenter.current().getPendingNotificationRequests { [weak self] requests in
-            if requests.isEmpty {
-                Task { @MainActor [weak self] in
-                    self?.scheduleReminders()
-                }
+    /// Always re-computes reminders relative to `lastResetDate` (not relative to "now").
+    func rescheduleReminders() {
+        let reset = lastResetDate
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            center.removePendingNotificationRequests(withIdentifiers: Self.reminderIDs)
+
+            let plan: [(String, Double, String)] = [
+                ("signing-day-5", 5, "Masa aktif WebRuntime tersisa 2 hari. Pastikan SideStore melakukan refresh via Wi-Fi."),
+                ("signing-day-6", 6, "Masa aktif WebRuntime berakhir besok! Buka SideStore sekarang agar aplikasi tidak terkunci.")
+            ]
+            for (id, day, body) in plan {
+                let interval = reset.addingTimeInterval(day * 86400).timeIntervalSinceNow
+                guard interval > 60 else { continue }
+                let content = UNMutableNotificationContent()
+                content.title = "Pengingat Signing WebRuntime"
+                content.body = body
+                content.sound = .default
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+                center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
             }
         }
     }
 
-    private func scheduleReminders() {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else { return }
-            center.removePendingNotificationRequests(withIdentifiers: ["signing-day-5", "signing-day-6"])
-
-            let day5 = UNMutableNotificationContent()
-            day5.title = "Pengingat Signing WebRuntime"
-            day5.body = "Masa aktif WebRuntime tersisa 2 hari. Pastikan SideStore melakukan refresh via Wi-Fi."
-            day5.sound = .default
-
-            let day6 = UNMutableNotificationContent()
-            day6.title = "Pengingat Signing WebRuntime"
-            day6.body = "Masa aktif WebRuntime berakhir besok! Buka SideStore sekarang agar aplikasi tidak terkunci."
-            day6.sound = .default
-
-            let trigger5 = UNTimeIntervalNotificationTrigger(timeInterval: 5 * 86400, repeats: false)
-            let trigger6 = UNTimeIntervalNotificationTrigger(timeInterval: 6 * 86400, repeats: false)
-
-            center.add(UNNotificationRequest(identifier: "signing-day-5", content: day5, trigger: trigger5))
-            center.add(UNNotificationRequest(identifier: "signing-day-6", content: day6, trigger: trigger6))
-        }
+    private static func bundleInstallDate() -> Date? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: Bundle.main.bundlePath)
+        return attrs?[.modificationDate] as? Date
     }
 }

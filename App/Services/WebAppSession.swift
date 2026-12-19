@@ -23,7 +23,11 @@ final class WebAppSession: NSObject, ObservableObject {
     private let onURLChange: (URL) -> Void
     private var observations: [NSKeyValueObservation] = []
     private var recentCrashTimestamps: [Date] = []
-    private var lastSavedURLAt: Date = .distantPast
+    private var pendingURLSave: Task<Void, Never>?
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+
+    /// Schemes that must stay inside the WebView (never handed to UIApplication.open).
+    private static let internalSchemes: Set<String> = ["http", "https", "about", "blob", "data", "javascript"]
 
     init(
         app: InstalledWebApp,
@@ -35,9 +39,15 @@ final class WebAppSession: NSObject, ObservableObject {
         self.onURLChange = onURLChange
         self.currentTitle = app.manifest.name
 
+        let isDesktop = app.manifest.userAgent?.lowercased() == "desktop"
+
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = [.all]
+        // Append a Safari token so Google/SSO providers don't reject the embedded WebView (disallowed_useragent).
+        config.applicationNameForUserAgent = isDesktop
+            ? "Version/17.0 Safari/605.1.15"
+            : "Version/17.0 Mobile/15E148 Safari/604.1"
 
         if app.manifest.dataStore == .ephemeral {
             config.websiteDataStore = .nonPersistent()
@@ -46,18 +56,13 @@ final class WebAppSession: NSObject, ObservableObject {
         }
 
         let prefs = WKWebpagePreferences()
-        if app.manifest.userAgent?.lowercased() == "desktop" {
-            prefs.preferredContentMode = .desktop
-        } else {
-            prefs.preferredContentMode = .mobile
-        }
+        prefs.preferredContentMode = isDesktop ? .desktop : .mobile
         config.defaultWebpagePreferences = prefs
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.allowsBackForwardNavigationGestures = true
         if let customUA = app.manifest.userAgent,
-           customUA.lowercased() != "mobile",
-           customUA.lowercased() != "desktop" {
+           !["mobile", "desktop"].contains(customUA.lowercased()) {
             wv.customUserAgent = customUA
         }
         self.webView = wv
@@ -75,22 +80,56 @@ final class WebAppSession: NSObject, ObservableObject {
 
     func reload() {
         didTerminateTooOften = false
+        recentCrashTimestamps.removeAll()
         webView.reload()
     }
 
     func loadStartURL() {
         didTerminateTooOften = false
+        recentCrashTimestamps.removeAll()
         if let url = URL(string: app.manifest.startUrl) {
             webView.load(URLRequest(url: url))
         }
     }
 
+    func load(_ url: URL) {
+        webView.load(URLRequest(url: url))
+    }
+
+    /// Immediately persists the current URL (used before hibernation / app backgrounding).
+    func persistCurrentURL() {
+        pendingURLSave?.cancel()
+        pendingURLSave = nil
+        if let url = webView.url, Self.isPersistable(url) {
+            onURLChange(url)
+        }
+    }
+
     func stopAndRelease() {
+        persistCurrentURL()
         observations.forEach { $0.invalidate() }
         observations.removeAll()
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        popupWebView = nil
+    }
+
+    private static func isPersistable(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased()
+        return scheme == "http" || scheme == "https"
+    }
+
+    /// Trailing debounce: the LAST url within the window is always saved (covers SPA pushState navigation).
+    private func scheduleURLSave(_ url: URL) {
+        guard Self.isPersistable(url) else { return }
+        pendingURLSave?.cancel()
+        pendingURLSave = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.onURLChange(url)
+            self.pendingURLSave = nil
+        }
     }
 
     private func setupObservers() {
@@ -104,7 +143,11 @@ final class WebAppSession: NSObject, ObservableObject {
             },
             webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
                 Task { @MainActor [weak self] in
-                    self?.currentURL = wv.url
+                    guard let self else { return }
+                    self.currentURL = wv.url
+                    if let url = wv.url {
+                        self.scheduleURLSave(url)
+                    }
                 }
             },
             webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
@@ -131,8 +174,10 @@ final class WebAppSession: NSObject, ObservableObject {
     }
 }
 
+// MARK: - Navigation
+
 extension WebAppSession: WKNavigationDelegate {
-    nonisolated func webView(
+    func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
@@ -143,10 +188,10 @@ extension WebAppSession: WKNavigationDelegate {
         }
 
         let scheme = url.scheme?.lowercased() ?? ""
-        if scheme != "http" && scheme != "https" {
-            Task { @MainActor in
-                UIApplication.shared.open(url)
-            }
+        if !Self.internalSchemes.contains(scheme) {
+            // myruntime://, mailto:, tel:, sms:, other app schemes
+            logBuffer.append(category: "NAV", message: "[\(app.id)] External scheme: \(scheme)")
+            UIApplication.shared.open(url)
             decisionHandler(.cancel)
             return
         }
@@ -156,96 +201,103 @@ extension WebAppSession: WKNavigationDelegate {
             return
         }
 
-        if navigationAction.navigationType == .linkActivated {
-            if app.manifest.isInScope(url) {
-                decisionHandler(.allow)
-            } else {
-                Task { @MainActor in
-                    logBuffer.append(category: "SCOPE", message: "[\(app.id)] Out-of-scope -> Safari: \(url.absoluteString)")
-                    externalSafariURL = url
-                }
-                decisionHandler(.cancel)
-            }
+        if (scheme == "http" || scheme == "https"),
+           navigationAction.navigationType == .linkActivated,
+           navigationAction.targetFrame?.isMainFrame ?? true,
+           !app.manifest.isInScope(url) {
+            logBuffer.append(category: "SCOPE", message: "[\(app.id)] Out-of-scope -> Safari: \(url.absoluteString)")
+            externalSafariURL = url
+            decisionHandler(.cancel)
             return
         }
 
         decisionHandler(.allow)
     }
 
-    nonisolated func webView(
+    func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
-        if !navigationResponse.canShowMIMEType {
-            decisionHandler(.download)
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        logBuffer.append(category: "NAV", message: "[\(app.id)] didFail: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        logBuffer.append(category: "NAV", message: "[\(app.id)] didFailProvisional: \(error.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = Date()
+        recentCrashTimestamps = recentCrashTimestamps.filter { now.timeIntervalSince($0) < 30 }
+        recentCrashTimestamps.append(now)
+        logBuffer.append(category: "CRASH", message: "[\(app.id)] WebContentProcessDidTerminate (count=\(recentCrashTimestamps.count))")
+
+        if recentCrashTimestamps.count <= 2 {
+            webView.reload()
         } else {
-            decisionHandler(.allow)
-        }
-    }
-
-    nonisolated func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        download.delegate = self
-    }
-
-    nonisolated func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        download.delegate = self
-    }
-
-    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor in
-            guard let url = webView.url else { return }
-            let now = Date()
-            if now.timeIntervalSince(lastSavedURLAt) >= 1.5 {
-                lastSavedURLAt = now
-                onURLChange(url)
-            }
-        }
-    }
-
-    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        Task { @MainActor in
-            let now = Date()
-            recentCrashTimestamps = recentCrashTimestamps.filter { now.timeIntervalSince($0) < 30 }
-            recentCrashTimestamps.append(now)
-            logBuffer.append(category: "CRASH", message: "[\(app.id)] WebContentProcessDidTerminate (count=\(recentCrashTimestamps.count))")
-
-            if recentCrashTimestamps.count <= 2 {
-                webView.reload()
-            } else {
-                didTerminateTooOften = true
-            }
+            didTerminateTooOften = true
         }
     }
 }
 
+// MARK: - Popups (OAuth / target=_blank)
+
 extension WebAppSession: WKUIDelegate {
-    nonisolated func webView(
+    func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            let inScope = app.manifest.isInScope(url)
+            if !inScope && !WebAppManifest.isKnownAuthHost(url) {
+                // Ordinary target=_blank link to an external site.
+                logBuffer.append(category: "SCOPE", message: "[\(app.id)] _blank out-of-scope -> Safari: \(url.absoluteString)")
+                externalSafariURL = url
+                return nil
+            }
+            if inScope && navigationAction.navigationType == .linkActivated {
+                // In-scope target=_blank link: keep it in the same container.
+                webView.load(navigationAction.request)
+                return nil
+            }
+        }
+
+        // OAuth / window.open popup: MUST reuse WebKit's configuration to keep cookies & window.opener.
         let popup = WKWebView(frame: .zero, configuration: configuration)
         popup.uiDelegate = self
-        Task { @MainActor in
-            logBuffer.append(category: "POPUP", message: "[\(app.id)] Opened OAuth/target=_blank popup")
-            self.popupWebView = popup
-        }
+        logBuffer.append(category: "POPUP", message: "[\(app.id)] Opened popup: \(navigationAction.request.url?.absoluteString ?? "about:blank")")
+        popupWebView = popup
         return popup
     }
 
-    nonisolated func webViewDidClose(_ webView: WKWebView) {
-        Task { @MainActor in
-            if webView == self.popupWebView {
-                self.popupWebView = nil
-            }
+    func webViewDidClose(_ webView: WKWebView) {
+        if webView == popupWebView {
+            logBuffer.append(category: "POPUP", message: "[\(app.id)] Popup closed by window.close()")
+            popupWebView = nil
         }
     }
 }
 
+// MARK: - Downloads
+
 extension WebAppSession: WKDownloadDelegate {
-    nonisolated func download(
+    func download(
         _ download: WKDownload,
         decideDestinationUsing response: URLResponse,
         suggestedFilename: String,
@@ -255,24 +307,29 @@ extension WebAppSession: WKDownloadDelegate {
         let appDownloads = docs.appendingPathComponent("Downloads/\(app.id)", isDirectory: true)
         try? FileManager.default.createDirectory(at: appDownloads, withIntermediateDirectories: true)
 
-        var destination = appDownloads.appendingPathComponent(suggestedFilename)
-        var counter = 1
+        let safeName = suggestedFilename.isEmpty ? "download" : suggestedFilename
+        var destination = appDownloads.appendingPathComponent(safeName)
         let baseName = destination.deletingPathExtension().lastPathComponent
         let ext = destination.pathExtension
+        var counter = 1
         while FileManager.default.fileExists(atPath: destination.path) {
             let numbered = ext.isEmpty ? "\(baseName)-\(counter)" : "\(baseName)-\(counter).\(ext)"
             destination = appDownloads.appendingPathComponent(numbered)
             counter += 1
         }
+        downloadDestinations[ObjectIdentifier(download)] = destination
+        logBuffer.append(category: "DOWNLOAD", message: "[\(app.id)] Started: \(destination.lastPathComponent)")
         completionHandler(destination)
     }
 
-    nonisolated func downloadDidFinish(_ download: WKDownload) {
-        Task { @MainActor in
-            if let url = download.progress.fileURL {
-                logBuffer.append(category: "DOWNLOAD", message: "[\(app.id)] Finished: \(url.lastPathComponent)")
-                downloadedFileURL = url
-            }
-        }
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let url = downloadDestinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        logBuffer.append(category: "DOWNLOAD", message: "[\(app.id)] Finished: \(url.lastPathComponent)")
+        downloadedFileURL = url
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        logBuffer.append(category: "DOWNLOAD", message: "[\(app.id)] Failed: \(error.localizedDescription)")
     }
 }

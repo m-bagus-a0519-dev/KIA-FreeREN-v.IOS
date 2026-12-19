@@ -7,6 +7,7 @@ struct DebugConsoleView: View {
     let logBuffer: LogBuffer
     @State private var entries: [LogEntry] = []
     @State private var copied = false
+    @State private var exportURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -44,15 +45,39 @@ struct DebugConsoleView: View {
                         UIPasteboard.general.string = logBuffer.exportText()
                         copied = true
                     }
+                    Button {
+                        exportLogs()
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
                     Button("Bersihkan", role: .destructive) {
                         logBuffer.clear()
                         entries = []
                     }
                 }
             }
+            .sheet(isPresented: Binding(
+                get: { exportURL != nil },
+                set: { if !$0 { exportURL = nil } }
+            )) {
+                if let url = exportURL {
+                    ActivityShareSheet(items: [url])
+                }
+            }
             .onAppear {
                 entries = logBuffer.allEntries().reversed()
             }
+        }
+    }
+
+    private func exportLogs() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("webruntime-logs-\(formatter.string(from: Date())).txt")
+        let text = logBuffer.exportText()
+        if (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil {
+            exportURL = url
         }
     }
 }

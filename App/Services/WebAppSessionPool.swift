@@ -5,15 +5,19 @@ import RuntimeCore
 
 @MainActor
 final class WebAppSessionPool: ObservableObject {
+    static let capacityDefaultsKey = "WebAppRuntime.lruCapacity"
+
     @Published private(set) var activeSessionIDs: Set<String> = []
+    @Published private(set) var snapshots: [String: UIImage] = [:]
     @Published var currentAppID: String?
 
     private var pool: LRUPool<String, WebAppSession>
     private let logBuffer: LogBuffer
     private let snapshotsDir: URL
-    private var memoryWarningObserver: NSObjectProtocol?
 
-    init(capacity: Int = 4, logBuffer: LogBuffer) {
+    init(logBuffer: LogBuffer) {
+        let saved = UserDefaults.standard.integer(forKey: Self.capacityDefaultsKey)
+        let capacity = (3...5).contains(saved) ? saved : 4
         self.pool = LRUPool<String, WebAppSession>(capacity: capacity)
         self.logBuffer = logBuffer
 
@@ -21,7 +25,9 @@ final class WebAppSessionPool: ObservableObject {
         self.snapshotsDir = caches.appendingPathComponent("Snapshots", isDirectory: true)
         try? FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
 
-        memoryWarningObserver = NotificationCenter.default.addObserver(
+        loadSnapshotsFromDisk()
+
+        NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
@@ -32,11 +38,7 @@ final class WebAppSessionPool: ObservableObject {
         }
     }
 
-    deinit {
-        if let observer = memoryWarningObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
+    var capacity: Int { pool.capacity }
 
     func session(
         for app: InstalledWebApp,
@@ -60,32 +62,39 @@ final class WebAppSessionPool: ObservableObject {
     }
 
     func closeSession(for appID: String) {
-        if let removed = pool.remove(appID) {
-            removed.stopAndRelease()
-            activeSessionIDs = Set(pool.orderedKeys)
-            if currentAppID == appID {
-                currentAppID = nil
-            }
-            logBuffer.append(category: "POOL", message: "Closed session '\(appID)'")
+        guard let removed = pool.remove(appID) else { return }
+        removed.stopAndRelease()
+        activeSessionIDs = Set(pool.orderedKeys)
+        if currentAppID == appID {
+            currentAppID = nil
         }
+        logBuffer.append(category: "POOL", message: "Closed session '\(appID)'")
+    }
+
+    /// Fully forget an app: close its session and delete its snapshot.
+    func removeApp(_ appID: String) {
+        closeSession(for: appID)
+        snapshots.removeValue(forKey: appID)
+        try? FileManager.default.removeItem(at: snapshotURL(for: appID))
     }
 
     func setCapacity(_ newCapacity: Int) {
+        UserDefaults.standard.set(newCapacity, forKey: Self.capacityDefaultsKey)
         let evicted = pool.setCapacity(newCapacity, protectedKey: currentAppID)
         activeSessionIDs = Set(pool.orderedKeys)
+        logBuffer.append(category: "POOL", message: "Capacity set to \(newCapacity) (evicted \(evicted.count))")
         for (evictedID, evictedSession) in evicted {
             Task { await hibernate(appID: evictedID, session: evictedSession) }
         }
     }
 
-    func snapshotImage(for appID: String) -> UIImage? {
-        let url = snapshotsDir.appendingPathComponent("\(appID).jpg")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+    /// Captures a snapshot of a visible session (e.g. before opening the switcher).
+    func captureSnapshot(of session: WebAppSession) async {
+        await storeSnapshot(appID: session.app.id, webView: session.webView)
     }
 
     private func handleMemoryWarning() async {
-        logBuffer.append(category: "MEMORY", message: "Received didReceiveMemoryWarningNotification; evicting inactive sessions")
+        logBuffer.append(category: "MEMORY", message: "Memory warning: evicting inactive sessions")
         let evicted = pool.evictAll(except: currentAppID)
         activeSessionIDs = Set(pool.orderedKeys)
         for (evictedID, evictedSession) in evicted {
@@ -94,14 +103,38 @@ final class WebAppSessionPool: ObservableObject {
     }
 
     private func hibernate(appID: String, session: WebAppSession) async {
-        let config = WKSnapshotConfiguration()
-        config.snapshotWidth = NSNumber(value: Double(UIScreen.main.bounds.width * 0.5))
-        if let image = try? await session.webView.takeSnapshot(configuration: config),
-           let jpeg = image.jpegData(compressionQuality: 0.7) {
-            let fileURL = snapshotsDir.appendingPathComponent("\(appID).jpg")
-            try? jpeg.write(to: fileURL, options: [.atomic])
-        }
+        session.persistCurrentURL()
+        await storeSnapshot(appID: appID, webView: session.webView)
         session.stopAndRelease()
         logBuffer.append(category: "POOL", message: "Hibernated session '\(appID)'")
+    }
+
+    private func storeSnapshot(appID: String, webView: WKWebView) async {
+        let config = WKSnapshotConfiguration()
+        let width = webView.bounds.width > 0 ? webView.bounds.width : 390
+        config.snapshotWidth = NSNumber(value: Double(width * 0.5))
+        guard let image = try? await webView.takeSnapshot(configuration: config),
+              let jpeg = image.jpegData(compressionQuality: 0.7) else {
+            return
+        }
+        try? jpeg.write(to: snapshotURL(for: appID), options: [.atomic])
+        snapshots[appID] = image
+    }
+
+    private func snapshotURL(for appID: String) -> URL {
+        snapshotsDir.appendingPathComponent("\(appID).jpg")
+    }
+
+    private func loadSnapshotsFromDisk() {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        var loaded: [String: UIImage] = [:]
+        for file in files where file.pathExtension == "jpg" {
+            if let image = UIImage(contentsOfFile: file.path) {
+                loaded[file.deletingPathExtension().lastPathComponent] = image
+            }
+        }
+        snapshots = loaded
     }
 }

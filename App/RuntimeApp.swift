@@ -17,7 +17,7 @@ struct RuntimeApp: App {
         let buffer = LogBuffer()
         self.logBuffer = buffer
         _registry = StateObject(wrappedValue: RegistryStore(logBuffer: buffer))
-        _pool = StateObject(wrappedValue: WebAppSessionPool(capacity: 4, logBuffer: buffer))
+        _pool = StateObject(wrappedValue: WebAppSessionPool(logBuffer: buffer))
     }
 
     var body: some Scene {
@@ -27,16 +27,26 @@ struct RuntimeApp: App {
                     WebAppContainerScreen(
                         session: session,
                         onBackToLauncher: {
-                            activeSession = nil
+                            Task {
+                                session.persistCurrentURL()
+                                await pool.captureSnapshot(of: session)
+                                activeSession = nil
+                            }
                         },
                         onOpenSwitcher: {
-                            showingSwitcher = true
+                            Task {
+                                session.persistCurrentURL()
+                                await pool.captureSnapshot(of: session)
+                                showingSwitcher = true
+                            }
                         }
                     )
                 } else {
                     LauncherView(
                         registry: registry,
                         onOpenApp: { app in openApp(app) },
+                        onRemoveApp: { app in removeApp(app) },
+                        onAppConfigChanged: { app in resetSessionIfLoaded(app) },
                         onOpenSwitcher: { showingSwitcher = true },
                         onOpenDebugConsole: { showingDebugConsole = true },
                         onOpenSettings: { showingSettings = true }
@@ -52,54 +62,83 @@ struct RuntimeApp: App {
                 DebugConsoleView(logBuffer: logBuffer)
             }
             .sheet(isPresented: $showingSettings) {
-                SettingsView(pool: pool, signingReminder: signingReminder)
+                SettingsView(
+                    registry: registry,
+                    pool: pool,
+                    signingReminder: signingReminder
+                )
             }
             .onOpenURL { url in
                 handleDeepLink(url)
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    signingReminder.scheduleRemindersIfNeeded()
+                switch newPhase {
+                case .active:
+                    signingReminder.rescheduleReminders()
+                case .background:
+                    activeSession?.persistCurrentURL()
+                default:
+                    break
                 }
             }
         }
     }
 
     private func openApp(_ app: InstalledWebApp) {
-        activeSession = pool.session(for: app) { url in
+        if let current = activeSession, current.app.id != app.id {
+            current.persistCurrentURL()
+        }
+        registry.markOpened(app.id)
+        let latest = registry.app(withID: app.id) ?? app
+        activeSession = pool.session(for: latest) { url in
             registry.updateLastVisitedURL(url, for: app.id)
+        }
+    }
+
+    private func removeApp(_ app: InstalledWebApp) {
+        if activeSession?.app.id == app.id {
+            activeSession = nil
+        }
+        pool.removeApp(app.id)
+        Task {
+            await registry.remove(app)
+        }
+    }
+
+    private func resetSessionIfLoaded(_ app: InstalledWebApp) {
+        let wasActive = activeSession?.app.id == app.id
+        pool.closeSession(for: app.id)
+        if wasActive {
+            activeSession = nil
         }
     }
 
     private func handleDeepLink(_ url: URL) {
         do {
             let action = try DeepLinkParser.parse(url) { appID, targetURL in
-                registry.apps.first(where: { $0.id == appID })?.manifest.isInScope(targetURL) ?? false
+                registry.app(withID: appID)?.manifest.isInScope(targetURL) ?? false
             }
             switch action {
             case .launcher:
+                activeSession?.persistCurrentURL()
                 activeSession = nil
             case .switcher:
                 showingSwitcher = true
             case .openApp(let appID):
-                if let app = registry.apps.first(where: { $0.id == appID }) {
+                if let app = registry.app(withID: appID) {
                     openApp(app)
                 }
             case .openPath(let appID, let path):
-                if let app = registry.apps.first(where: { $0.id == appID }) {
+                if let app = registry.app(withID: appID) {
                     openApp(app)
-                    if let base = URL(string: app.manifest.startUrl),
-                       var components = URLComponents(url: base, resolvingAgainstBaseURL: false) {
-                        components.path = path
-                        if let target = components.url {
-                            activeSession?.webView.load(URLRequest(url: target))
-                        }
+                    if let target = app.manifest.resolveURL(path: path) {
+                        activeSession?.load(target)
                     }
                 }
             case .openURL(let appID, let targetURL):
-                if let app = registry.apps.first(where: { $0.id == appID }) {
+                if let app = registry.app(withID: appID) {
                     openApp(app)
-                    activeSession?.webView.load(URLRequest(url: targetURL))
+                    activeSession?.load(targetURL)
                 }
             }
         } catch {

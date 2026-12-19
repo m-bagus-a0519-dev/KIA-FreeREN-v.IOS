@@ -29,6 +29,14 @@ targets:
           - CFBundleURLName: local.personal.webruntime
             CFBundleURLSchemes:
               - myruntime
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: local.personal.webruntime.wapp
+            UTTypeDescription: WebAppRuntime Package
+            UTTypeConformsTo:
+              - public.zip-archive
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - wapp
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.personal.webruntime
