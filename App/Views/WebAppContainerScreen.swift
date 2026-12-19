@@ -5,6 +5,7 @@ import WebKit
 struct WebAppContainerScreen: View {
     @ObservedObject var session: WebAppSession
     let onBackToLauncher: () -> Void
+    let onOpenSwitcher: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,6 +33,10 @@ struct WebAppContainerScreen: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
+
+                Button(action: onOpenSwitcher) {
+                    Image(systemName: "square.stack")
+                }
 
                 Button {
                     session.reload()

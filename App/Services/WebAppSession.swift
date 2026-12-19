@@ -16,6 +16,7 @@ final class WebAppSession: NSObject, ObservableObject {
     @Published var canGoForward = false
     @Published var externalSafariURL: URL?
     @Published var popupWebView: WKWebView?
+    @Published var downloadedFileURL: URL?
     @Published var didTerminateTooOften = false
 
     private let logBuffer: LogBuffer
@@ -150,6 +151,11 @@ extension WebAppSession: WKNavigationDelegate {
             return
         }
 
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+
         if navigationAction.navigationType == .linkActivated {
             if app.manifest.isInScope(url) {
                 decisionHandler(.allow)
@@ -164,6 +170,26 @@ extension WebAppSession: WKNavigationDelegate {
         }
 
         decisionHandler(.allow)
+    }
+
+    nonisolated func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        if !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    nonisolated func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -213,6 +239,39 @@ extension WebAppSession: WKUIDelegate {
         Task { @MainActor in
             if webView == self.popupWebView {
                 self.popupWebView = nil
+            }
+        }
+    }
+}
+
+extension WebAppSession: WKDownloadDelegate {
+    nonisolated func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let appDownloads = docs.appendingPathComponent("Downloads/\(app.id)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appDownloads, withIntermediateDirectories: true)
+
+        var destination = appDownloads.appendingPathComponent(suggestedFilename)
+        var counter = 1
+        let baseName = destination.deletingPathExtension().lastPathComponent
+        let ext = destination.pathExtension
+        while FileManager.default.fileExists(atPath: destination.path) {
+            let numbered = ext.isEmpty ? "\(baseName)-\(counter)" : "\(baseName)-\(counter).\(ext)"
+            destination = appDownloads.appendingPathComponent(numbered)
+            counter += 1
+        }
+        completionHandler(destination)
+    }
+
+    nonisolated func downloadDidFinish(_ download: WKDownload) {
+        Task { @MainActor in
+            if let url = download.progress.fileURL {
+                logBuffer.append(category: "DOWNLOAD", message: "[\(app.id)] Finished: \(url.lastPathComponent)")
+                downloadedFileURL = url
             }
         }
     }
