@@ -43,17 +43,23 @@ final class RegistryStore: ObservableObject {
         }
     }
 
-    func add(manifest: WebAppManifest) {
+    func add(manifest: WebAppManifest, profileGroup: String? = nil) {
         let uniqueID = makeUniqueID(base: manifest.id)
+        let normalizedGroup = profileGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = (normalizedGroup?.isEmpty == false) ? normalizedGroup : nil
+        let sharedUUID = group.flatMap { g in
+            apps.first(where: { $0.profileGroup?.lowercased() == g.lowercased() })?.dataStoreUUID
+        }
         let entry = InstalledWebApp(
             id: uniqueID,
             manifest: manifest,
-            dataStoreUUID: UUID(),
-            sortOrder: (apps.map(\.sortOrder).max() ?? -1) + 1
+            dataStoreUUID: sharedUUID ?? UUID(),
+            sortOrder: (apps.map(\.sortOrder).max() ?? -1) + 1,
+            profileGroup: group
         )
         apps.append(entry)
         save()
-        logBuffer.append(category: "REGISTRY", message: "Added app '\(uniqueID)' with dataStoreUUID \(entry.dataStoreUUID.uuidString)")
+        logBuffer.append(category: "REGISTRY", message: "Added app '\(uniqueID)' (group: \(group ?? "isolated"))")
     }
 
     func duplicate(_ app: InstalledWebApp) {
@@ -72,8 +78,11 @@ final class RegistryStore: ObservableObject {
     func remove(_ app: InstalledWebApp) async {
         apps.removeAll { $0.id == app.id }
         save()
-        try? await WKWebsiteDataStore.remove(forIdentifier: app.dataStoreUUID)
-        logBuffer.append(category: "REGISTRY", message: "Removed app '\(app.id)' and cleaned WKWebsiteDataStore")
+        let stillInUse = apps.contains { $0.dataStoreUUID == app.dataStoreUUID }
+        if !stillInUse {
+            try? await WKWebsiteDataStore.remove(forIdentifier: app.dataStoreUUID)
+        }
+        logBuffer.append(category: "REGISTRY", message: "Removed app '\(app.id)' (dataStore cleaned: \(!stillInUse))")
     }
 
     func clearData(for app: InstalledWebApp) async {

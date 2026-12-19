@@ -3,12 +3,13 @@ import RuntimeCore
 
 struct AddWebAppSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let onAdd: (WebAppManifest) -> Void
+    let onAdd: (WebAppManifest, String?) -> Void
 
     @State private var name = ""
     @State private var urlString = "https://"
     @State private var scopeText = ""
     @State private var userAgentMode = "mobile"
+    @State private var profileGroup = ""
     @State private var errorMessage: String?
 
     var body: some View {
@@ -30,6 +31,12 @@ struct AddWebAppSheet: View {
                         Text("Mobile").tag("mobile")
                         Text("Desktop").tag("desktop")
                     }
+                }
+
+                Section("Profil Sesi / Login Google (Opsional)") {
+                    TextField("Grup Profil (kosong = terisolasi penuh)", text: $profileGroup)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
 
                 if let errorMessage {
@@ -80,7 +87,8 @@ struct AddWebAppSheet: View {
 
         do {
             try manifest.validate()
-            onAdd(manifest)
+            let trimmedGroup = profileGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            onAdd(manifest, trimmedGroup.isEmpty ? nil : trimmedGroup)
             dismiss()
         } catch {
             errorMessage = "\(error)"

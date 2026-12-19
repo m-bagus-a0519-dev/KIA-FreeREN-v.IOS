@@ -102,8 +102,8 @@ struct LauncherView: View {
                 }
             }
             .sheet(isPresented: $showingAddSheet) {
-                AddWebAppSheet { manifest in
-                    registry.add(manifest: manifest)
+                AddWebAppSheet { manifest, profileGroup in
+                    registry.add(manifest: manifest, profileGroup: profileGroup)
                 }
             }
         }

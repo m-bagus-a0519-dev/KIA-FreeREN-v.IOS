@@ -9,6 +9,7 @@ public struct InstalledWebApp: Codable, Identifiable, Equatable, Sendable {
     public var snapshotFileName: String?
     public var isPinned: Bool
     public var sortOrder: Int
+    public var profileGroup: String?
     public var installedAt: Date
     public var lastOpenedAt: Date?
 
@@ -20,6 +21,7 @@ public struct InstalledWebApp: Codable, Identifiable, Equatable, Sendable {
         snapshotFileName: String? = nil,
         isPinned: Bool = false,
         sortOrder: Int = 0,
+        profileGroup: String? = nil,
         installedAt: Date = Date(),
         lastOpenedAt: Date? = nil
     ) {
@@ -30,6 +32,7 @@ public struct InstalledWebApp: Codable, Identifiable, Equatable, Sendable {
         self.snapshotFileName = snapshotFileName
         self.isPinned = isPinned
         self.sortOrder = sortOrder
+        self.profileGroup = profileGroup
         self.installedAt = installedAt
         self.lastOpenedAt = lastOpenedAt
     }
