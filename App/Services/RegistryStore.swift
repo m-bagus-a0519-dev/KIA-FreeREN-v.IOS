@@ -72,7 +72,7 @@ final class RegistryStore: ObservableObject {
     func remove(_ app: InstalledWebApp) async {
         apps.removeAll { $0.id == app.id }
         save()
-        await WKWebsiteDataStore.remove(forIdentifier: app.dataStoreUUID)
+        try? await WKWebsiteDataStore.remove(forIdentifier: app.dataStoreUUID)
         logBuffer.append(category: "REGISTRY", message: "Removed app '\(app.id)' and cleaned WKWebsiteDataStore")
     }
 
