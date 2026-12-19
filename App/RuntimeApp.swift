@@ -3,10 +3,14 @@ import RuntimeCore
 
 @main
 struct RuntimeApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var registry: RegistryStore
     @StateObject private var pool: WebAppSessionPool
+    @StateObject private var signingReminder = SigningReminderService()
     @State private var activeSession: WebAppSession?
     @State private var showingSwitcher = false
+    @State private var showingDebugConsole = false
+    @State private var showingSettings = false
     private let logBuffer: LogBuffer
 
     init() {
@@ -30,9 +34,13 @@ struct RuntimeApp: App {
                         }
                     )
                 } else {
-                    LauncherView(registry: registry) { app in
-                        openApp(app)
-                    }
+                    LauncherView(
+                        registry: registry,
+                        onOpenApp: { app in openApp(app) },
+                        onOpenSwitcher: { showingSwitcher = true },
+                        onOpenDebugConsole: { showingDebugConsole = true },
+                        onOpenSettings: { showingSettings = true }
+                    )
                 }
             }
             .sheet(isPresented: $showingSwitcher) {
@@ -40,8 +48,19 @@ struct RuntimeApp: App {
                     openApp(app)
                 }
             }
+            .sheet(isPresented: $showingDebugConsole) {
+                DebugConsoleView(logBuffer: logBuffer)
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView(pool: pool, signingReminder: signingReminder)
+            }
             .onOpenURL { url in
                 handleDeepLink(url)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    signingReminder.scheduleRemindersIfNeeded()
+                }
             }
         }
     }

@@ -4,6 +4,9 @@ import RuntimeCore
 struct LauncherView: View {
     @ObservedObject var registry: RegistryStore
     let onOpenApp: (InstalledWebApp) -> Void
+    let onOpenSwitcher: () -> Void
+    let onOpenDebugConsole: () -> Void
+    let onOpenSettings: () -> Void
 
     @State private var showingAddSheet = false
 
@@ -79,6 +82,17 @@ struct LauncherView: View {
             }
             .navigationTitle("WebRuntime")
             .toolbar {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button(action: onOpenSwitcher) {
+                        Image(systemName: "square.stack")
+                    }
+                    Button(action: onOpenDebugConsole) {
+                        Image(systemName: "terminal")
+                    }
+                    Button(action: onOpenSettings) {
+                        Image(systemName: "gearshape")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showingAddSheet = true
