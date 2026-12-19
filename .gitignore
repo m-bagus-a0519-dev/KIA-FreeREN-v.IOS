@@ -1,0 +1,24 @@
+# Swift / SPM
+.build/
+.swiftpm/
+Package.resolved
+
+# Xcode / XcodeGen
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# OS
+.DS_Store
+Thumbs.db
+*~
+
+# VS Code
+.vscode/
+
+# Design docs
+*.pdf

@@ -1,0 +1,36 @@
+name: WebAppRuntime
+options:
+  bundleIdPrefix: local.personal
+  deploymentTarget:
+    iOS: "17.0"
+
+packages:
+  RuntimeCore:
+    path: Packages/RuntimeCore
+
+targets:
+  WebAppRuntime:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    dependencies:
+      - package: RuntimeCore
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: WebRuntime
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        NSCameraUsageDescription: "Digunakan oleh web app untuk mengambil foto saat unggah file."
+        NSPhotoLibraryUsageDescription: "Digunakan oleh web app untuk memilih foto saat unggah file."
+        CFBundleURLTypes:
+          - CFBundleURLName: local.personal.webruntime
+            CFBundleURLSchemes:
+              - myruntime
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.personal.webruntime
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
